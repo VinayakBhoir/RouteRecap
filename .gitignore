@@ -1,0 +1,20 @@
+# Generated videos and output
+output/
+
+# Google Maps Timeline data
+Timeline.json
+
+# Python virtual environment
+.venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# IDE settings
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
