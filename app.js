@@ -57,6 +57,13 @@ function plan(list, frames, fps) {
     seen[key] = (seen[key] || 0) + 1;
     legs.push({path, gap: t.unknown, t, i, km: t.km, w: Math.min(12, Math.max(1, Math.sqrt(t.km))) * (seen[key] > 1 ? .4 : 1)});
   });
+  const cine = $('camera').value === 'cinematic';
+  if (cine) { // brief pause on arrival at the ends of the longest journeys (at most 12)
+    const min = Math.max(50, list.map(t => t.km).sort((a, b) => b-a)[11] || 0);
+    for (let j = legs.length-1; j >= 0; j--) { const l = legs[j];
+      if (l.t && l.km >= min) legs.splice(j+1, 0, {hold: true, gap: true, path: [l.path.at(-1), l.path.at(-1)], w: 1.5, km: 0, i: l.i}); }
+  }
+  const travel = frames - Math.round(fps*5), pos = [];
   for (const l of legs) {
     l.start = total; total += l.w; l.base = 0;
     l.m = l.path.map(c => [mx(c[0]), my(c[1])]);
@@ -64,7 +71,7 @@ function plan(list, frames, fps) {
     for (let k = 1; k < l.m.length; k++) l.cum.push(l.cum[k-1] + Math.hypot(l.m[k][0]-l.m[k-1][0], l.m[k][1]-l.m[k-1][1]));
   }
   let sum = 0; for (const l of legs) { l.base = sum; sum += l.km; }
-  const travel = frames - Math.round(fps*5), pos = [];
+
   let n = 0;
   for (let f = 0; f < travel; f++) {
     const u = f / (travel-1) * total;
@@ -73,7 +80,7 @@ function plan(list, frames, fps) {
     let k = 1; while (k < l.cum.length-1 && l.cum[k] < d) k++;
     const r = (d - l.cum[k-1]) / (l.cum[k] - l.cum[k-1] || 1);
     const x = l.m[k-1][0] + (l.m[k][0]-l.m[k-1][0])*r, y = l.m[k-1][1] + (l.m[k][1]-l.m[k-1][1])*r;
-    pos.push({x, y, n, k, km: l.base + l.km*q});
+    pos.push({x, y, n, k, km: l.base + l.km*q, arc: l.km > 300 ? Math.sin(Math.PI*q) : 0, near: l.hold ? 1 : 0});
   }
   // Centred moving averages: the camera anticipates, so it never lags or cuts
   const smooth = (a, w) => { const s = [0]; a.forEach(v => s.push(s.at(-1)+v));
@@ -84,10 +91,24 @@ function plan(list, frames, fps) {
   const zoom = smooth(smooth(pos.map((p, i) => {
     let spread = 2e-5;
     for (let j = Math.max(0, i-fps*1.5|0); j < Math.min(pos.length, i+fps*1.5|0); j += step)
-      spread = Math.max(spread, Math.abs(pos[j].x-cx[i]), Math.abs(pos[j].y-cy[i])/1.4);
+      spread = Math.max(spread, Math.hypot(pos[j].x-cx[i], pos[j].y-cy[i]));
     return Math.min(13, Math.max(1.5, Math.log2(380 / (512*spread))));
   }), w*2), w);
-  return {legs, pos, cam: pos.map((_, i) => ({center: inv(cx[i], cy[i]), zoom: zoom[i]})), total: sum, frames, travel};
+  const arc = smooth(pos.map(p => p.arc), w), near = smooth(pos.map(p => p.near), w);
+  // Heading: smoothed travel direction, turning at most 30 degrees per second
+  const la = fps*2|0, at = (a, i) => a[Math.max(0, Math.min(a.length-1, i))];
+  let bearing = 0;
+  const cam = pos.map((_, i) => {
+    const dx = at(cx, i+la) - at(cx, i-w), dy = at(cy, i+la) - at(cy, i-w);
+    if (cine && Math.hypot(dx, dy) > 1e-6) {
+      const turn = ((Math.atan2(dx, -dy)*180/Math.PI - bearing) % 360 + 540) % 360 - 180;
+      bearing += Math.max(-30/fps, Math.min(30/fps, turn * 1.5/fps));
+    }
+    return cine
+      ? {center: inv(cx[i], cy[i]), zoom: Math.max(1.5, zoom[i] - 1.3*arc[i] + .5*near[i]*(1-arc[i])), pitch: 55 - 30*arc[i], bearing}
+      : {center: inv(cx[i], cy[i]), zoom: zoom[i], pitch: 45, bearing: 8*Math.sin(i/fps/6)};
+  });
+  return {legs, pos, cam, total: sum, frames, travel};
 }
 
 const line = (path, c) => ({type: 'Feature', properties: {c}, geometry: {type: 'LineString', coordinates: path}});
@@ -95,11 +116,14 @@ const fc = features => ({type: 'FeatureCollection', features});
 
 function makeMap(list, scale) {
   map?.remove();
-  const sat = $('style').value === 'satellite';
+  const style0 = $('style').value, sat = style0 !== 'night';
+  const eox = y => `https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless${y}_3857/default/g/{z}/{y}/{x}.jpg`;
+  const own = style0 === 'custom', url = own ? $('tileUrl').value.trim() : eox(style0 === 'satellite2024' ? '-2024' : '');
+  if (own && !(url.includes('{z}') && $('tileCredit').value.trim())) throw Error('Enter your tile URL and its required credit.');
   const sources = {omt: {type: 'vector', url: 'https://tiles.openfreemap.org/planet'}};
   const layers = [{id: 'bg', type: 'background', paint: {'background-color': '#061320'}}];
   if (sat) {
-    sources.sat = {type: 'raster', tileSize: 256, maxzoom: 14, tiles: ['https://tiles.maps.eox.at/wmts/1.0.0/s2cloudless_3857/default/g/{z}/{y}/{x}.jpg']};
+    sources.sat = {type: 'raster', tileSize: 256, maxzoom: own ? 18 : 14, tiles: [url]};
     layers.push({id: 'sat', type: 'raster', source: 'sat', paint: {'raster-saturation': -.15, 'raster-contrast': .15, 'raster-brightness-max': .85, 'raster-fade-duration': 0}});
   } else {
     layers.push({id: 'water', type: 'fill', source: 'omt', 'source-layer': 'water', paint: {'fill-color': '#12395a'}},
@@ -136,12 +160,35 @@ function placeName(c) {
   return best;
 }
 
+// Only drives with real intermediate points are matched; anything doubtful keeps the recorded path
+async function snapTrip(t) {
+  if (t.snapped !== undefined) return t.snapped || t;
+  if (t.unknown || t.path.length < 5 || !/PASSENGER|DRIVING|VEHICLE|MOTORCYCL|BUS|TAXI/i.test(t.type || '')) return t;
+  const path = [];
+  for (let i = 0; i < t.path.length-1; i += 89) {
+    const part = t.path.slice(i, i+90);
+    const url = `${cfg.osrmUrl || 'http://localhost:5000'}/match/v1/driving/${part.map(c => c.join(',')).join(';')}?overview=full&geometries=geojson&gaps=ignore&radiuses=${part.map(() => 30).join(';')}`;
+    let r;
+    try { r = await (await fetch(url)).json(); } catch { throw Error('OSRM is not reachable. Start it, or untick road snapping.'); }
+    const m = r.matchings;
+    if (r.code !== 'Ok' || m.length !== 1 || m[0].confidence < .5 || r.tracepoints.filter(p => !p).length > part.length*.1) return t.snapped = false, t;
+    path.push(...m[0].geometry.coordinates);
+  }
+  return t.snapped = {...t, path, snapped: true};
+}
+
 async function run(record) {
-  const list = selected();
+  let list = selected();
   if (busy || !list.length) return say(busy ? 'Already running.' : 'No journeys in this period.');
   busy = true; stopped = false;
   let encoder, lock;
   try {
+    if ($('snap').checked) {
+      const snapped = [];
+      for (const t of list) { if (stopped) break; snapped.push(await snapTrip(t)); say(`Matching roads ${snapped.length} of ${list.length}`); }
+      if (stopped) return say('Stopped.');
+      list = snapped;
+    }
     const fps = +$('fps').value, W = +$('width').value, H = W*16/9, seconds = Math.max(10, +$('duration').value);
     const P = plan(list, Math.round(seconds*fps), fps);
     say('Loading map…');
@@ -173,18 +220,18 @@ async function run(record) {
       }
       const here = inv(p.x, p.y);
       map.getSource('live').setData(fc(!end && !leg.gap ? [line([...leg.path.slice(0, p.k), here], COLORS[leg.i % 6])] : []));
-      if (!end) map.jumpTo({...P.cam[f], pitch: 45, bearing: 8*Math.sin(f/fps/6)});
+      if (!end) map.jumpTo(P.cam[f]);
       else {
         if (!endCam) {
           const b = new maplibregl.LngLatBounds();
           P.legs.forEach(l => l.path.forEach(c => b.extend(c)));
-          const a = {center: map.getCenter(), zoom: map.getZoom(), bearing: map.getBearing()};
+          const a = {center: map.getCenter(), zoom: map.getZoom(), bearing: map.getBearing(), pitch: map.getPitch()};
           const z = map.cameraForBounds(b, {padding: {top: 300, bottom: 500, left: 90, right: 90}, maxZoom: 11});
           endCam = {a, z: z || a};
         }
         let q = Math.min(1, end/(fps*3)); q = q*q*(3-2*q);
         const {a, z} = endCam, mix = (i, j) => i + (j-i)*q;
-        map.jumpTo({center: [mix(a.center.lng, z.center.lng), mix(a.center.lat, z.center.lat)], zoom: mix(a.zoom, z.zoom), pitch: 45*(1-q), bearing: a.bearing*(1-q)});
+        map.jumpTo({center: [mix(a.center.lng, z.center.lng), mix(a.center.lat, z.center.lat)], zoom: mix(a.zoom, z.zoom), pitch: a.pitch*(1-q), bearing: a.bearing*(1-q)});
       }
       if (record) await new Promise(res => { const timer = setTimeout(res, 8000); map.once('idle', () => { clearTimeout(timer); res(); }); map.triggerRepaint(); });
       else await new Promise(requestAnimationFrame);
@@ -199,13 +246,13 @@ async function run(record) {
         g.fillText(s, 540, y, 980); g.shadowBlur = 0;
       };
       // The dot stays on screen for every frame; hollow while crossing an unrecorded gap
-      const at = map.project(here), hollow = leg.gap && !end;
+      const at = map.project(here), hollow = leg.gap && !leg.hold && !end;
       g.beginPath(); g.arc(at.x, at.y, 13 + 2*Math.sin(f/fps*5), 0, 7);
       g.shadowColor = '#fff'; g.shadowBlur = 40; g.fillStyle = '#fff'; g.strokeStyle = '#fff'; g.lineWidth = 5;
       hollow ? g.stroke() : g.fill(); g.shadowBlur = 0;
       const trip = list[leg.i];
       const date = new Date(trip.d + 'T12:00:00Z').toLocaleDateString('en-GB', {month: 'long', year: 'numeric', day: 'numeric', timeZone: 'UTC'});
-      if (f % Math.ceil(fps/2) === 0) shownName = (!leg.gap && trip.to) || placeName(here) || shownName;
+      if (f % Math.ceil(fps/2) === 0) shownName = ((!leg.gap || leg.hold) && trip.to) || placeName(here) || shownName;
       text($('title').value, 130, 64);
       if (!end) { text(date, 205, 38, '#cfe3ee'); text(shownName, 1590, 52); }
       else {
@@ -213,7 +260,10 @@ async function run(record) {
         text(years, 205, 38, '#cfe3ee'); text(`${list.length} journeys`, 1590, 52);
       }
       text(`${fmt(end ? P.total : p.km)} km`, 1730, 130, '#ffd166');
-      text('Sentinel-2 cloudless by EOX (modified Copernicus data 2016 & 2017) | © OpenMapTiles © OpenStreetMap', 1880, 19, '#ffffffcc', 'sans-serif');
+      const s0 = $('style').value;
+      const credit = s0 === 'custom' ? $('tileCredit').value : s0 === 'night' ? '' : `Sentinel-2 cloudless - s2maps.eu by EOX IT Services GmbH (Contains modified Copernicus Sentinel data ${s0 === 'satellite' ? '2016 & 2017' : '2024'})${s0 === 'satellite' ? '' : ', CC BY-NC-SA 4.0'}`;
+      text(credit, 1850, 19, '#ffffffcc', 'sans-serif');
+      text('© OpenMapTiles © OpenStreetMap' + ($('snap').checked && list.some(t => t.snapped) ? ' | Some roads are estimated' : ''), 1880, 19, '#ffffffcc', 'sans-serif');
       const fade = Math.max(1 - f/(fps*.7), (f - (P.frames - fps*.7))/(fps*.7), 0);
       g.fillStyle = `rgba(2,8,16,${Math.min(1, fade)})`; g.fillRect(0, 0, 1080, 1920);
 
